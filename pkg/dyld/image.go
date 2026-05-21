@@ -448,7 +448,10 @@ func (i *CacheImage) SlidePointer(addr uint64) uint64 {
 }
 
 func (i *CacheImage) relativeSelectorBase() (uint64, error) {
-	if !i.cache.IsDyld4 && i.Name == "/usr/lib/libobjc.A.dylib" {
+	if i.Name == "/usr/lib/libobjc.A.dylib" {
+		// libobjc is used to discover Objective-C optimizations, so asking the
+		// cache for its relative selector base while parsing libobjc recurses
+		// through the same sync.Once in File.GetOptimizations.
 		return 0, nil
 	}
 
@@ -467,8 +470,8 @@ func (f *File) relativeSelectorBase() (uint64, error) {
 			return
 		}
 
-		if opt.GetVersion() >= 16 {
-			f.rsBase = opt.RelativeMethodListsBaseAddress(f.objcOptRoAddr)
+		f.rsBase = opt.RelativeMethodListsBaseAddress(f.objcOptRoAddr)
+		if _, ok := opt.(*ObjCOptimizationHeader); ok {
 			f.rsBase += f.Headers[f.UUID].SharedRegionStart // TODO: can I trust SharedRegionStart? should this be Mapping[0].Address?
 		}
 	})
