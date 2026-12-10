@@ -3,8 +3,10 @@ package dyld
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -112,6 +114,82 @@ func TestOpenUniversalCacheFamily(t *testing.T) {
 	}
 }
 
+type countingCacheCloser struct{ calls int }
+
+func (c *countingCacheCloser) Close() error {
+	c.calls++
+	return nil
+}
+
+func TestOpenReaderFamily(t *testing.T) {
+	const base = "dyld_shared_cache_arm64e"
+	const main = base + ".development"
+	const subcache = base + ".01"
+	const symbols = base + ".symbols"
+	primary := syntheticPrimaryBytes(t, layoutOneSubcache, func(h *CacheHeader) {
+		h.CacheType = CacheTypeUniversal
+		h.SymbolFileUUID[0] = 3
+	})
+	for _, tc := range []struct {
+		name string
+		uuid byte
+		want []string
+	}{
+		{"valid family", 2, []string{main, subcache, symbols}},
+		{"stale member", 9, []string{main, subcache}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member := syntheticMemberBytes(t, tc.uuid, nil)
+			data := map[string][]byte{
+				main:     primary,
+				subcache: member,
+				symbols:  syntheticMemberBytes(t, 3, nil),
+			}
+			closers := map[string]*countingCacheCloser{
+				main:     {},
+				subcache: {},
+			}
+			var requested []string
+			f, err := OpenReaderFamily(main, func(name string) (io.ReaderAt, io.Closer, int64, error) {
+				requested = append(requested, name)
+				b, ok := data[name]
+				if !ok {
+					return nil, nil, 0, os.ErrNotExist
+				}
+				var closer io.Closer
+				if c := closers[name]; c != nil {
+					closer = c
+				}
+				return bytes.NewReader(b), closer, int64(len(b)), nil
+			})
+			if tc.uuid == 2 {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(f.Headers) != 3 || f.symUUID != (types.UUID{3}) || f.Size() != int64(len(primary)+len(member)) {
+					t.Fatalf("wrong family: %d members, symbols %s, size %d", len(f.Headers), f.symUUID, f.Size())
+				}
+				if f.Name() != "" {
+					t.Fatalf("reader family unexpectedly reports a local path: %q", f.Name())
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "did NOT match expected UUID") {
+				t.Fatalf("wrong stale-member error: %v", err)
+			}
+			if !slices.Equal(requested, tc.want) {
+				t.Fatalf("requested %v, want %v", requested, tc.want)
+			}
+			for name, closer := range closers {
+				if closer.calls != 1 {
+					t.Errorf("%q closed %d times, want 1", name, closer.calls)
+				}
+			}
+		})
+	}
+}
+
 func TestOpenOldNumberedDevelopmentCache(t *testing.T) {
 	main := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e.development")
 	data := syntheticPrimaryBytes(t, layoutOneOldSubcache, func(h *CacheHeader) {
@@ -143,6 +221,13 @@ func writeSyntheticPrimary(t *testing.T, dir string, layout syntheticLayout) str
 // to id, and a fake code signature, after letting mutate adjust the header.
 func writeSyntheticMember(t *testing.T, path string, id byte, mutate func(*CacheHeader)) {
 	t.Helper()
+	if err := os.WriteFile(path, syntheticMemberBytes(t, id, mutate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func syntheticMemberBytes(t *testing.T, id byte, mutate func(*CacheHeader)) []byte {
+	t.Helper()
 	var header CacheHeader
 	copy(header.Magic[:], "dyld_v1arm64ex1")
 	header.UUID[0] = id
@@ -159,9 +244,7 @@ func writeSyntheticMember(t *testing.T, path string, id byte, mutate func(*Cache
 	if err := binary.Write(&data, binary.BigEndian, fakeCodeSignature); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, data.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	return data.Bytes()
 }
 
 // declareMissingMapping makes a member header point at a mapping that lies

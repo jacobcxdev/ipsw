@@ -354,30 +354,48 @@ func (f *File) readLegacyImageTextInfo(uuid mtypes.UUID, info CacheImageInfo, fi
 
 // Open opens the named file and prepares it for use as a dyld binary.
 func Open(name string) (*File, error) {
+	f, err := OpenReaderFamily(name, openCacheFile)
+	if err != nil {
+		return nil, err
+	}
+	f.path = name
+	return f, nil
+}
 
+// CacheReaderOpener supplies one cache member's reader and exact length.
+// When a closer is returned, the cache takes ownership of it.
+type CacheReaderOpener func(name string) (io.ReaderAt, io.Closer, int64, error)
+
+// OpenReaderFamily opens a cache and its header-declared members through open.
+// name identifies the primary and is used to derive the other member names.
+func OpenReaderFamily(name string, open CacheReaderOpener) (*File, error) {
 	log.WithFields(log.Fields{
 		"cache": name,
 	}).Debug("Parsing Cache")
 
-	r, closer, size, err := openCacheFile(name)
+	if open == nil {
+		return nil, errors.New("missing cache reader opener")
+	}
+	r, closer, size, err := open(name)
 	if err != nil {
 		return nil, err
+	}
+	if r == nil || size < 0 {
+		return nil, closeCacheReader(closer, fmt.Errorf("%s: invalid cache reader or size", name))
 	}
 
 	ff, err := newFile(r, size)
 	if err != nil {
-		closer.Close()
-		return nil, err
+		return nil, closeCacheReader(closer, err)
 	}
 
 	// Register the primary before any member can fail so Close releases it
 	// alongside whatever subcaches were mapped up to that point.
 	ff.closers[ff.UUID] = closer
 	ff.size = size
-	ff.path = name
 
 	if ff.IsDyld4 {
-		if err := ff.openSubCaches(name); err != nil {
+		if err := ff.openSubCaches(name, open); err != nil {
 			// When cleanup succeeds the member error is returned as-is, so a
 			// missing file is still a bare *fs.PathError for os.IsNotExist.
 			if cerr := ff.Close(); cerr != nil {
@@ -404,10 +422,10 @@ func Open(name string) (*File, error) {
 // .symbols file when one is referenced. Any member it maps is registered in
 // f.closers before it can fail, so the caller only has to Close f on error.
 // parseCache guarantees SubCacheInfo holds exactly SubCacheArrayCount entries.
-func (f *File) openSubCaches(name string) error {
+func (f *File) openSubCaches(name string, open CacheReaderOpener) error {
 	hdr := f.Headers[f.UUID]
 	for i, info := range f.SubCacheInfo {
-		subSize, err := f.openCacheMember(cacheMemberPath(name, hdr, subCacheSuffix(info, i)), info.UUID)
+		subSize, err := f.openCacheMember(cacheMemberPath(name, hdr, subCacheSuffix(info, i)), info.UUID, open)
 		if err != nil {
 			return err
 		}
@@ -417,7 +435,7 @@ func (f *File) openSubCaches(name string) error {
 		return nil
 	}
 	// Size() reports the mapped runtime cache; .symbols is not part of it.
-	if _, err := f.openCacheMember(cacheMemberPath(name, hdr, ".symbols"), hdr.SymbolFileUUID); err != nil {
+	if _, err := f.openCacheMember(cacheMemberPath(name, hdr, ".symbols"), hdr.SymbolFileUUID, open); err != nil {
 		return err
 	}
 	f.symUUID = hdr.SymbolFileUUID
@@ -449,13 +467,16 @@ func subCacheSuffix(info SubcacheEntry, idx int) string {
 // member's UUID. The UUID check runs before parsing so a stale member from
 // another build fails with the mismatch rather than with whatever parsing it
 // happens to trip over.
-func (f *File) openCacheMember(name string, want mtypes.UUID) (int64, error) {
-	r, closer, size, err := openCacheFile(name)
+func (f *File) openCacheMember(name string, want mtypes.UUID, open CacheReaderOpener) (int64, error) {
+	r, closer, size, err := open(name)
 	if err != nil {
 		return 0, err
 	}
 	// Until the closer is registered in f.closers, every failure releases it here.
-	fail := func(err error) (int64, error) { return 0, errors.Join(err, closer.Close()) }
+	fail := func(err error) (int64, error) { return 0, closeCacheReader(closer, err) }
+	if r == nil || size < 0 {
+		return fail(fmt.Errorf("%s: invalid cache reader or size", name))
+	}
 	uuid, err := getUUID(r)
 	if err != nil {
 		return fail(fmt.Errorf("%s: %w", name, err))
@@ -471,6 +492,15 @@ func (f *File) openCacheMember(name string, want mtypes.UUID) (int64, error) {
 		return 0, fmt.Errorf("failed to parse cache %s: %w", name, err)
 	}
 	return size, nil
+}
+
+func closeCacheReader(closer io.Closer, err error) error {
+	if closer != nil {
+		if closeErr := closer.Close(); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
+	}
+	return err
 }
 
 // Close releases the address-to-symbol table, the string table copies held for
@@ -503,7 +533,7 @@ func (f *File) Close() error {
 	for uuid, closer := range f.closers {
 		delete(f.closers, uuid)
 		delete(f.r, uuid) // a lookup after Close fails as a nil reader, not a fault
-		if err := closer.Close(); err != nil {
+		if err := closeCacheReader(closer, nil); err != nil {
 			errs = append(errs, err)
 		}
 	}
