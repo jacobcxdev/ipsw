@@ -560,7 +560,8 @@ func (i *CacheImage) GetMacho() (*macho.File, error) {
 			return i.GetVMAddress(offset)
 		},
 	}
-	i.m, err = macho.NewFile(io.NewSectionReader(i.cache.r[i.cuuid], int64(offset), int64(i.TextSegmentSize)), macho.FileConfig{
+	var nameErr error
+	m, err := macho.NewFile(io.NewSectionReader(i.cache.r[i.cuuid], int64(offset), int64(i.TextSegmentSize)), macho.FileConfig{
 		Offset:               int64(offset),
 		SectionReader:        types.NewCustomSectionReader(i.cache.r[i.cuuid], &vma, 0, 1<<63-1),
 		CacheReader:          i,
@@ -571,12 +572,32 @@ func (i *CacheImage) GetMacho() (*macho.File, error) {
 			if err != nil {
 				return nil, err
 			}
+			if i.cache.sparseStrings {
+				at, err := i.cache.sparseStringTableLookup(uuid, off, size)
+				if err != nil {
+					return nil, err
+				}
+				// go-macho consumes this callback synchronously but its
+				// return type cannot carry an I/O error.
+				return func(index uint64) string {
+					if nameErr != nil {
+						return ""
+					}
+					var name string
+					name, nameErr = at(index)
+					return name
+				}, nil
+			}
 			return i.cache.stringTableLookup(uuid, off, size)
 		},
 	})
 	if err != nil {
 		return nil, err
 	}
+	if nameErr != nil {
+		return nil, nameErr
+	}
+	i.m = m
 
 	return i.m, nil
 }

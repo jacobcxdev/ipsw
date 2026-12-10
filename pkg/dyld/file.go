@@ -126,6 +126,8 @@ type File struct {
 	// LC_SYMTAB string pool that every dylib pointing at the pool shares
 	strtabMu sync.Mutex
 	strtabs  map[mtypes.UUID]cachedStrtab
+	// Range readers fetch only the string names an image actually uses.
+	sparseStrings bool
 
 	// dylibsTrieData is the raw dylibs trie, kept once a read of it succeeds
 	dylibsTrieMu   sync.Mutex
@@ -354,7 +356,7 @@ func (f *File) readLegacyImageTextInfo(uuid mtypes.UUID, info CacheImageInfo, fi
 
 // Open opens the named file and prepares it for use as a dyld binary.
 func Open(name string) (*File, error) {
-	f, err := OpenReaderFamily(name, openCacheFile)
+	f, err := openReaderFamily(name, openCacheFile)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +371,15 @@ type CacheReaderOpener func(name string) (io.ReaderAt, io.Closer, int64, error)
 // OpenReaderFamily opens a cache and its header-declared members through open.
 // name identifies the primary and is used to derive the other member names.
 func OpenReaderFamily(name string, open CacheReaderOpener) (*File, error) {
+	f, err := openReaderFamily(name, open)
+	if err != nil {
+		return nil, err
+	}
+	f.sparseStrings = true
+	return f, nil
+}
+
+func openReaderFamily(name string, open CacheReaderOpener) (*File, error) {
 	log.WithFields(log.Fields{
 		"cache": name,
 	}).Debug("Parsing Cache")
@@ -2464,6 +2475,40 @@ func (f *File) stringTableLookup(uuid mtypes.UUID, off int64, size uint64) (func
 			b = b[:n]
 		}
 		return string(b)
+	}, nil
+}
+
+// sparseStringTableLookup reads one name at a time through the member reader.
+func (f *File) sparseStringTableLookup(uuid mtypes.UUID, off int64, size uint64) (func(uint64) (string, error), error) {
+	r := f.r[uuid]
+	if r == nil || off < 0 || size > uint64(math.MaxInt64-off) {
+		return nil, fmt.Errorf("invalid string table range %#x, size %#x", off, size)
+	}
+	if size != 0 {
+		var last [1]byte
+		if n, err := r.ReadAt(last[:], off+int64(size)-1); n != 1 {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("failed to read string table end: %w", err)
+		}
+	}
+	buf := bufio.NewReader(nil)
+	return func(index uint64) (string, error) {
+		if index >= size {
+			return "", fmt.Errorf("string table index %#x outside size %#x", index, size)
+		}
+		const maxName = 1 << 20
+		remaining := int64(size - index)
+		buf.Reset(io.NewSectionReader(r, off+int64(index), min(remaining, maxName+1)))
+		name, err := buf.ReadString(0)
+		if err == nil {
+			return name[:len(name)-1], nil
+		}
+		if errors.Is(err, io.EOF) && int64(len(name)) == remaining && len(name) <= maxName {
+			return name, nil
+		}
+		return "", fmt.Errorf("incomplete or oversized symbol name at %#x: %w", off+int64(index), err)
 	}, nil
 }
 

@@ -684,6 +684,66 @@ func TestGetMachoSharesStringPool(t *testing.T) {
 	}
 }
 
+type sparseStringReadProbe struct {
+	source   io.ReaderAt
+	bytes    int
+	deniedAt int64
+}
+
+func (r *sparseStringReadProbe) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) > 4096 || off == r.deniedAt {
+		return 0, fmt.Errorf("blocked sparse read at %#x", off)
+	}
+	n, err := r.source.ReadAt(p, off)
+	r.bytes += n
+	return n, err
+}
+
+func TestSparseStringTableLookupReadsOnlyRequestedNames(t *testing.T) {
+	const size = 1 << 20
+	data := make([]byte, size)
+	copy(data[1:], "_name\x00")
+	copy(data[size-4:], "tail")
+	probe := &sparseStringReadProbe{source: bytes.NewReader(data), deniedAt: -1}
+	id := mtypes.UUID{1}
+	f := &File{r: map[mtypes.UUID]io.ReaderAt{id: probe}}
+	at, err := f.sparseStringTableLookup(id, 0, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		index uint64
+		name  string
+	}{{1, "_name"}, {size - 4, "tail"}} {
+		if name, err := at(tc.index); err != nil || name != tc.name {
+			t.Fatalf("name at %#x = %q, %v; want %q", tc.index, name, err, tc.name)
+		}
+	}
+	if probe.bytes > 1+4096+4 {
+		t.Fatalf("read %d bytes for two short names", probe.bytes)
+	}
+	if _, err := at(size); err == nil {
+		t.Fatal("accepted index past the table")
+	}
+	if _, err := f.sparseStringTableLookup(id, 0, size+1); err == nil {
+		t.Fatal("accepted table past the cache member")
+	}
+}
+
+func TestGetMachoPropagatesSparseStringReadFailure(t *testing.T) {
+	source, images := sharedPoolCache(t, [2][]string{{"_a_one", "_a_two"}, {"_b_one", "_b_two"}})
+	image := images[0]
+	image.cache.sparseStrings = true
+	image.cache.r[image.cuuid] = &sparseStringReadProbe{source: source, deniedAt: source.watchOff + 1}
+	if m, err := image.GetMacho(); m != nil || err == nil || !strings.Contains(err.Error(), "blocked sparse read") {
+		t.Fatalf("GetMacho = %v, %v; want sparse read error", m, err)
+	}
+	image.cache.r[image.cuuid] = source
+	if m, err := image.GetMacho(); err != nil || m.Symtab.Syms[0].Name != "_a_one" {
+		t.Fatalf("retry after sparse read failure: %v", err)
+	}
+}
+
 func TestSlidePointerMappingBoundaries(t *testing.T) {
 	uuid := mtypes.UUID{1}
 	f := &File{
